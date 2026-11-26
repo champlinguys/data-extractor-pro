@@ -30,6 +30,11 @@ Prefer to build from source? See [Building](#building) below.
 
 Status:
 - **NTFS** open -> browse -> export - working (Qt5 GUI + CLI).
+- **Xbox One/Series external drives** - working: the console's GPT hides
+  behind a protective MBR ending in `99 CC` instead of `55 AA`, and its NTFS
+  boot sector has no jump, boot code or end marker, so lsblk, fdisk, Windows
+  and most recovery tools see a blank disk. Both are recognised; the boot
+  sector is accepted on its BPB alone (`tools/verify_xbox.sh`).
 - **Intel Optane reconstruction (span merge)** - working: merges a QLC + Optane
   image into the reconstructed disk. An oracle-backed coverage study (see
   `src/optane/FORMAT_NOTES.md section 3b`) showed this span+QLC reconstruction is
@@ -330,6 +335,8 @@ tools/verify_corestorage_password.sh  # FileVault 2: build a CoreStorage volume
                            # locked with a password (tools/mkcorestorage.py does
                            # the wrapping with Python's own PBKDF2 and AES key
                            # wrap), then open it with the password alone
+tools/verify_xbox.sh       # Xbox: GPT behind a 99 CC MBR + a bare NTFS boot
+                           # sector, the layout the console writes
 python3 tools/verify_apfs.py   # APFS: synthetic containers from tools/mkapfs.py
 ```
 

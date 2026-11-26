@@ -148,11 +148,49 @@ void forEachAttribute(const std::vector<uint8_t>& rec, Fn&& fn) {
 
 // ---------------------------------------------------------------------------
 
+namespace {
+
+bool isPow2In(uint64_t v, uint64_t lo, uint64_t hi) {
+    return v >= lo && v <= hi && (v & (v - 1)) == 0;
+}
+
+// Does this boot sector's BPB have the shape every NTFS volume has?
+//
+// Used only when the 0x55AA end marker is missing, because the OEM string
+// alone is then too weak to stand on. The FAT-era fields NTFS leaves at zero
+// are what rule out a FAT or exFAT record that happens to say "NTFS".
+bool ntfsBpbConsistent(const uint8_t* b) {
+    uint64_t bps = rd16(b + 0x0B);
+    if (!isPow2In(bps, 256, 4096)) return false;
+    uint64_t spc = decodeSizeField(static_cast<int8_t>(b[0x0D]), 1);
+    if (!isPow2In(spc, 1, 4096)) return false;
+    // Reserved sectors, FAT count, root entries, 16-bit sector count and
+    // sectors per FAT: all must be zero on NTFS.
+    if (rd16(b + 0x0E) || b[0x10] || rd16(b + 0x11) || rd16(b + 0x13) ||
+        rd16(b + 0x16))
+        return false;
+    if (rd64(b + 0x28) == 0 || rd64(b + 0x30) == 0) return false;
+    const uint64_t cluster = bps * spc;
+    uint64_t mftRec = decodeSizeField(static_cast<int8_t>(b[0x40]),
+                                      static_cast<uint32_t>(cluster));
+    uint64_t idxRec = decodeSizeField(static_cast<int8_t>(b[0x44]),
+                                      static_cast<uint32_t>(cluster));
+    return isPow2In(mftRec, 256, 65536) && isPow2In(idxRec, 256, 65536);
+}
+
+} // namespace
+
 bool NtfsFilesystem::probe(ImageSource& vol) {
     uint8_t boot[512];
     if (vol.readAt(0, boot, sizeof boot) < sizeof boot) return false;
-    return std::memcmp(boot + 3, "NTFS    ", 8) == 0
-        && boot[510] == 0x55 && boot[511] == 0xAA;
+    if (std::memcmp(boot + 3, "NTFS    ", 8) != 0) return false;
+    if (boot[510] == 0x55 && boot[511] == 0xAA) return true;
+    // An Xbox One/Series console formats its external drives with a boot
+    // sector that has no jump, no boot code and no 0x55AA marker: the
+    // console never boots from it, so it writes only the BPB. Windows and
+    // most recovery tools then report "cannot read NTFS boot sector" on a
+    // healthy volume. Accept it when the BPB itself checks out.
+    return ntfsBpbConsistent(boot);
 }
 
 std::unique_ptr<NtfsFilesystem> NtfsFilesystem::open(std::shared_ptr<ImageSource> vol) {

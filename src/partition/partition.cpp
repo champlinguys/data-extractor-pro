@@ -512,6 +512,27 @@ std::vector<Partition> scanPartitions(const std::shared_ptr<ImageSource>& img,
     const uint32_t sectorSize = detectSectorSize(img, mbr);
     bool hasSig = (mbr[510] == 0x55 && mbr[511] == 0xAA);
 
+    // Xbox One/Series external storage: a protective MBR (disk signature
+    // 0x12345678) that ends in 0x99CC instead of 0x55AA, in front of an
+    // otherwise standard GPT. The odd marker is presumably there so a PC
+    // ignores the drive, and it works: the kernel, fdisk, libblkid and Windows
+    // all see no partition table at all. Only the GPT path is opened up for
+    // it - a 0x99CC sector without a protective entry is not treated as a
+    // classic MBR.
+    // Seen on case benjamin: a 5 TB Seagate Xbox drive whose single NTFS
+    // partition starts at LBA 4, with the entry array at LBA 3.
+    bool xboxSig = (mbr[510] == 0x99 && mbr[511] == 0xCC);
+    if (xboxSig) {
+        bool protective = false;
+        for (int i = 0; i < 4; ++i)
+            if (mbr[446 + i * 16 + 4] == 0xEE) protective = true;
+        if (protective) {
+            out = scanGpt(img, sectorSize);
+            for (auto& p : out) p.scheme = "Xbox " + p.scheme;
+            if (!out.empty()) return withOrphans(std::move(out));
+        }
+    }
+
     // A bare filesystem volume (image of a single partition, no partition
     // table) has an FS boot record at sector 0, which also carries the 0x55AA
     // signature. Detect the common ones so we don't mis-parse the VBR's boot
