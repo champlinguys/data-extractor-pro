@@ -3,6 +3,7 @@
 #include "gui/settings.h"
 #include "gui/preferences_dialog.h"
 #include "gui/device_picker.h"
+#include "gui/photo_collage.h"
 #include "core/apple_double.h"
 #include "core/file_times.h"
 #include "core/file_owner.h"
@@ -109,6 +110,13 @@ MainWindow::MainWindow() {
 
     auto* editMenu = menuBar()->addMenu("&Edit");
     editMenu->addAction(prefsAct);
+
+    auto* toolsMenu = menuBar()->addMenu("&Tools");
+    auto* collageAct = toolsMenu->addAction("Customer PDF Photo &Collage...");
+    connect(collageAct, &QAction::triggered, this, [this] {
+        de::gui::PhotoCollageDialog dlg(this);
+        dlg.exec();
+    });
 
     auto* tb = addToolBar("Main");
     tb->addAction(openAct);

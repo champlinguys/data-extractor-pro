@@ -58,6 +58,7 @@ add_executable(data-extractor
   src/gui/settings.cpp
   src/gui/preferences_dialog.cpp
   src/gui/device_picker.cpp
+  src/gui/photo_collage.cpp
 )
 target_link_libraries(data-extractor PRIVATE de_engine Qt5::Widgets)
 
