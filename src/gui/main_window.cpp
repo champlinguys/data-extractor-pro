@@ -65,6 +65,15 @@ constexpr int RoleLoaded  = Qt::UserRole + 5;   // lazy-load guard
 constexpr int RoleName    = Qt::UserRole + 6;
 constexpr int RoleLocked  = Qt::UserRole + 7;   // partition is a locked encrypted volume
 constexpr int RoleCrypto  = Qt::UserRole + 8;   // "bitlocker" or "corestorage"
+constexpr int RoleDeleted = Qt::UserRole + 9;   // FsNode.isDeleted
+// Set by "Uncheck Deleted" on a checked folder: its not-yet-loaded contents
+// are selected *except* deleted entries. Cleared when the user ticks or unticks
+// the folder (or one above it) again, which means "everything" once more.
+constexpr int RoleSkipDeleted = Qt::UserRole + 10;
+
+bool isCheckable(const QTreeWidgetItem* it) {
+    return it->flags() & Qt::ItemIsUserCheckable;
+}
 
 QString humanSize(uint64_t n) {
     const char* u[] = {"B", "KiB", "MiB", "GiB", "TiB"};
@@ -91,6 +100,12 @@ MainWindow::MainWindow() {
     openRaidAct->setShortcut(QKeySequence("Ctrl+R"));
     connect(openRaidAct, &QAction::triggered, this, &MainWindow::openRaidSet);
 
+    auto* uncheckDeletedAct = new QAction("Uncheck &Deleted", this);
+    uncheckDeletedAct->setShortcut(QKeySequence("Ctrl+Shift+D"));
+    uncheckDeletedAct->setToolTip("Untick every deleted file and folder, "
+                                  "including inside checked folders not yet expanded");
+    connect(uncheckDeletedAct, &QAction::triggered, this, &MainWindow::uncheckDeleted);
+
     auto* exportAct = new QAction("&Export Selected...", this);
     exportAct->setShortcut(QKeySequence("Ctrl+E"));
     connect(exportAct, &QAction::triggered, this, &MainWindow::exportSelected);
@@ -109,6 +124,8 @@ MainWindow::MainWindow() {
     connect(quitAct, &QAction::triggered, qApp, &QApplication::quit);
 
     auto* editMenu = menuBar()->addMenu("&Edit");
+    editMenu->addAction(uncheckDeletedAct);
+    editMenu->addSeparator();
     editMenu->addAction(prefsAct);
 
     auto* toolsMenu = menuBar()->addMenu("&Tools");
@@ -121,6 +138,7 @@ MainWindow::MainWindow() {
     auto* tb = addToolBar("Main");
     tb->addAction(openAct);
     tb->addAction(openOptaneAct);
+    tb->addAction(uncheckDeletedAct);
     tb->addAction(exportAct);
 
     tree_ = new QTreeWidget;
@@ -889,6 +907,7 @@ QTreeWidgetItem* MainWindow::makeNode(const FsNode& node, int partIndex, ItemKin
     item->setData(0, RoleSize, static_cast<qulonglong>(node.size));
     item->setData(0, RoleLoaded, false);
     item->setData(0, RoleName, QString::fromStdString(node.name));
+    item->setData(0, RoleDeleted, node.isDeleted);
     // Checkbox for export selection (folders included). Checking a folder
     // exports its whole subtree (walked from the filesystem, so lazy-unloaded
     // children are included). We manage tri-state manually rather than with
@@ -903,7 +922,13 @@ QTreeWidgetItem* MainWindow::makeNode(const FsNode& node, int partIndex, ItemKin
 
 void MainWindow::populateChildren(QTreeWidgetItem* item) {
     if (item->data(0, RoleLoaded).toBool()) return;
-    item->setData(0, RoleLoaded, true);
+    {
+        // Silently: any setData fires itemChanged, which onItemChanged would
+        // take for the user re-ticking this folder - and a re-tick wipes its
+        // "Uncheck Deleted" exclusion.
+        QSignalBlocker quiet(tree_);
+        item->setData(0, RoleLoaded, true);
+    }
 
     Filesystem* fs = mountFor(item);
     // Remove the placeholder child.
@@ -937,19 +962,30 @@ void MainWindow::populateChildren(QTreeWidgetItem* item) {
     tree_->setUpdatesEnabled(false);
     QSignalBlocker blocker(tree_);
 
-    bool parentChecked = (item->flags() & Qt::ItemIsUserCheckable) &&
-                         item->checkState(0) == Qt::Checked;
+    bool parentChecked = isCheckable(item) && item->checkState(0) == Qt::Checked;
+    bool skipDeleted = parentChecked && item->data(0, RoleSkipDeleted).toBool();
+    bool leftOut = false;
     QList<QTreeWidgetItem*> kids;
     kids.reserve(static_cast<int>(children.size()));
     for (const auto& c : children) {
         auto* child = makeNode(c, part, c.isDir ? ItemKind::Directory : ItemKind::File);
-        // Newly-revealed children inherit a checked parent's export selection.
-        if (parentChecked) child->setCheckState(0, Qt::Checked);
+        // Newly-revealed children inherit a checked parent's export selection,
+        // minus deleted entries if "Uncheck Deleted" was applied to it.
+        if (parentChecked) {
+            if (skipDeleted && c.isDeleted) {
+                leftOut = true;
+            } else {
+                child->setCheckState(0, Qt::Checked);
+                if (skipDeleted) child->setData(0, RoleSkipDeleted, true);
+            }
+        }
         kids.push_back(child);
     }
     if (kids.isEmpty())
         kids.push_back(new QTreeWidgetItem({QString("(empty)")}));
     item->addChildren(kids);
+    // The folder now shows what it always meant: partly selected.
+    if (leftOut) refreshCheckStates(item);
 
     tree_->setUpdatesEnabled(true);
 }
@@ -994,12 +1030,16 @@ void MainWindow::onItemChanged(QTreeWidgetItem* item, int column) {
     if (st == Qt::PartiallyChecked) return; // set by us, not a user toggle
 
     updatingChecks_ = true;
-    // Down: apply the (un)check to all loaded descendants.
+    // Down: apply the (un)check to all loaded descendants. A deliberate toggle
+    // means the whole folder, deleted entries included, so it also drops any
+    // "Uncheck Deleted" exclusion on the way.
+    item->setData(0, RoleSkipDeleted, false);
     std::function<void(QTreeWidgetItem*)> applyDown = [&](QTreeWidgetItem* it) {
         for (int i = 0; i < it->childCount(); ++i) {
             auto* c = it->child(i);
-            if (c->flags() & Qt::ItemIsUserCheckable) {
+            if (isCheckable(c)) {
                 c->setCheckState(0, st);
+                c->setData(0, RoleSkipDeleted, false);
                 applyDown(c);
             }
         }
@@ -1007,12 +1047,18 @@ void MainWindow::onItemChanged(QTreeWidgetItem* item, int column) {
     applyDown(item);
 
     // Up: recompute each ancestor's state from its (loaded) children.
-    for (QTreeWidgetItem* p = item->parent(); p && (p->flags() & Qt::ItemIsUserCheckable);
-         p = p->parent()) {
+    refreshCheckStates(item->parent());
+    updatingChecks_ = false;
+}
+
+void MainWindow::refreshCheckStates(QTreeWidgetItem* p) {
+    const bool wasUpdating = updatingChecks_;
+    updatingChecks_ = true;
+    for (; p && isCheckable(p); p = p->parent()) {
         int checked = 0, unchecked = 0, total = 0;
         for (int i = 0; i < p->childCount(); ++i) {
             auto* c = p->child(i);
-            if (!(c->flags() & Qt::ItemIsUserCheckable)) continue;
+            if (!isCheckable(c)) continue;
             ++total;
             if (c->checkState(0) == Qt::Checked) ++checked;
             else if (c->checkState(0) == Qt::Unchecked) ++unchecked;
@@ -1022,18 +1068,119 @@ void MainWindow::onItemChanged(QTreeWidgetItem* item, int column) {
                             : unchecked == total ? Qt::Unchecked
                             : Qt::PartiallyChecked);
     }
-    updatingChecks_ = false;
+    updatingChecks_ = wasUpdating;
 }
 
+void MainWindow::uncheckDeleted() {
+    int unticked = 0;
+    updatingChecks_ = true;
+    tree_->setUpdatesEnabled(false);
+
+    std::function<void(QTreeWidgetItem*)> untickAll = [&](QTreeWidgetItem* it) {
+        it->setCheckState(0, Qt::Unchecked);
+        it->setData(0, RoleSkipDeleted, false);
+        for (int i = 0; i < it->childCount(); ++i)
+            if (isCheckable(it->child(i))) untickAll(it->child(i));
+    };
+    // Post-order, so each folder's tri-state is re-derived from children that
+    // have already been settled.
+    std::function<void(QTreeWidgetItem*)> walk = [&](QTreeWidgetItem* it) {
+        for (int i = 0; i < it->childCount(); ++i) {
+            auto* c = it->child(i);
+            if (!isCheckable(c) || c->checkState(0) == Qt::Unchecked) continue;
+            if (c->data(0, RoleDeleted).toBool()) {
+                untickAll(c);
+                ++unticked;
+                continue;
+            }
+            // Selected live entry: whatever of it isn't loaded yet must leave
+            // deleted entries out too, both on export and when expanded later.
+            c->setData(0, RoleSkipDeleted, true);
+            walk(c);
+            int checked = 0, unchecked = 0, total = 0;
+            for (int k = 0; k < c->childCount(); ++k) {
+                auto* g = c->child(k);
+                if (!isCheckable(g)) continue;
+                ++total;
+                if (g->checkState(0) == Qt::Checked) ++checked;
+                else if (g->checkState(0) == Qt::Unchecked) ++unchecked;
+            }
+            if (total > 0)
+                c->setCheckState(0, checked == total ? Qt::Checked
+                                    : unchecked == total ? Qt::Unchecked
+                                    : Qt::PartiallyChecked);
+        }
+    };
+    for (int i = 0; i < tree_->topLevelItemCount(); ++i)
+        walk(tree_->topLevelItem(i));
+
+    tree_->setUpdatesEnabled(true);
+    updatingChecks_ = false;
+    status_->setText(QString("Unchecked %1 deleted item(s) in the expanded folders; "
+                             "deleted entries in checked folders not yet expanded "
+                             "will be left out of the export too.")
+                         .arg(unticked));
+}
+
+namespace {
+// What a checked row selects, for deciding how to export it.
+//   all:        everything beneath it, deleted entries included.
+//   allButDel:  every live entry beneath it and no deleted one - what
+//               "Uncheck Deleted" leaves behind.
+// A row that is neither is a hand-picked mix and is exported piece by piece.
+struct Selection { bool all = false; bool allButDel = false; };
+
+Selection selectionOf(const QTreeWidgetItem* it) {
+    Selection s;
+    const Qt::CheckState st = it->checkState(0);
+    if (st == Qt::Unchecked) return s;
+    const bool skip = it->data(0, RoleSkipDeleted).toBool();
+    const bool loaded = it->data(0, RoleLoaded).toBool();
+    const bool isDir = it->data(0, RoleIsDir).toBool();
+    int checkableKids = 0;
+    if (isDir && loaded)
+        for (int i = 0; i < it->childCount(); ++i)
+            if (isCheckable(it->child(i))) ++checkableKids;
+    if (checkableKids == 0) {
+        // A file, a folder never expanded, or an empty one: its own tick and
+        // flag are the whole story.
+        if (st != Qt::Checked) return s;
+        s.all = !skip || !isDir;   // the flag only matters below a folder
+        s.allButDel = skip || !isDir;
+        return s;
+    }
+    s.all = s.allButDel = true;
+    for (int i = 0; i < it->childCount(); ++i) {
+        const auto* c = it->child(i);
+        if (!isCheckable(c)) continue;
+        const Selection cs = selectionOf(c);
+        if (c->data(0, RoleDeleted).toBool()) {
+            // A deleted child is fine for allButDel only when it is left out.
+            s.all = s.all && cs.all;
+            s.allButDel = s.allButDel && c->checkState(0) == Qt::Unchecked;
+        } else {
+            s.all = s.all && cs.all;
+            s.allButDel = s.allButDel && cs.allButDel;
+        }
+        if (!s.all && !s.allButDel) break;
+    }
+    return s;
+}
+} // namespace
+
 void MainWindow::collectExportRoots(QTreeWidgetItem* item,
-                                    QList<QTreeWidgetItem*>& out) {
+                                    QList<QTreeWidgetItem*>& out,
+                                    QList<bool>& skipDeleted) {
     for (int i = 0; i < item->childCount(); ++i) {
         auto* c = item->child(i);
-        if (!(c->flags() & Qt::ItemIsUserCheckable)) { continue; }
-        switch (c->checkState(0)) {
-            case Qt::Checked:          out.push_back(c); break;      // whole subtree
-            case Qt::PartiallyChecked: collectExportRoots(c, out); break; // dig in
-            default: break;                                          // unchecked
+        if (!isCheckable(c) || c->checkState(0) == Qt::Unchecked) continue;
+        const Selection s = selectionOf(c);
+        if (s.all) {                       // whole subtree
+            out.push_back(c); skipDeleted.push_back(false);
+        } else if (s.allButDel) {          // whole subtree, deleted entries left out
+            out.push_back(c); skipDeleted.push_back(true);
+        } else {
+            collectExportRoots(c, out, skipDeleted); // hand-picked: dig in
         }
     }
 }
@@ -1083,7 +1230,8 @@ QString sanitizeName(const QString& name) {
 // Worker-thread recursion: mirror a node to disk. Touches no Qt widgets; talks
 // to the UI only through the atomic counters and the mutex-guarded name.
 void MainWindow::exportWalk(Filesystem* fs, const FsNode& node, const QString& destDir,
-                            std::vector<uint64_t>& ancestors, int depth) {
+                            std::vector<uint64_t>& ancestors, int depth,
+                            bool skipDeleted) {
     if (exportCancel_.load()) return;
     QString safe = sanitizeName(QString::fromStdString(node.name));
     QString outPath = QDir(destDir).filePath(safe);
@@ -1113,7 +1261,8 @@ void MainWindow::exportWalk(Filesystem* fs, const FsNode& node, const QString& d
         de::applyInvokingOwner(outPath.toStdString());
         if (ident != 0) ancestors.push_back(ident);
         for (const auto& c : fs->listDir(node)) {
-            exportWalk(fs, c, outPath, ancestors, depth + 1);
+            if (skipDeleted && c.isDeleted) continue;
+            exportWalk(fs, c, outPath, ancestors, depth + 1, skipDeleted);
             if (exportCancel_.load()) {
                 if (ident != 0) ancestors.pop_back();
                 return;
@@ -1212,8 +1361,9 @@ void MainWindow::exportWalk(Filesystem* fs, const FsNode& node, const QString& d
 void MainWindow::exportSelected() {
     // Gather the roots of every checked subtree.
     QList<QTreeWidgetItem*> roots;
+    QList<bool> rootSkipDeleted;
     for (int i = 0; i < tree_->topLevelItemCount(); ++i)
-        collectExportRoots(tree_->topLevelItem(i), roots);
+        collectExportRoots(tree_->topLevelItem(i), roots, rootSkipDeleted);
     if (roots.isEmpty()) {
         QMessageBox::information(this, "Export",
             "Tick the checkbox next to the files or folders you want to export.\n"
@@ -1241,9 +1391,10 @@ void MainWindow::exportSelected() {
 
     // Resolve the filesystem + node for each root on the UI thread (mounting
     // reads the image); the worker then owns all image access exclusively.
-    struct Job { Filesystem* fs; FsNode node; };
+    struct Job { Filesystem* fs; FsNode node; bool skipDeleted; };
     std::vector<Job> jobs;
-    for (auto* root : roots) {
+    for (int r = 0; r < roots.size(); ++r) {
+        auto* root = roots[r];
         Filesystem* fs = mountFor(root);
         if (!fs) continue;
         FsNode node;
@@ -1251,7 +1402,7 @@ void MainWindow::exportSelected() {
         node.name = root->data(0, RoleName).toString().toStdString();
         node.isDir =
             static_cast<ItemKind>(root->data(0, RoleKind).toInt()) == ItemKind::Directory;
-        jobs.push_back({fs, node});
+        jobs.push_back({fs, node, rootSkipDeleted[r]});
     }
 
     exportCancel_ = false; exportDone_ = false; exportUserCancelled_ = false;
@@ -1281,7 +1432,7 @@ void MainWindow::exportSelected() {
             for (const auto& j : jobs) {
                 // Fresh chain per root: two checked roots are independent walks.
                 std::vector<uint64_t> ancestors;
-                exportWalk(j.fs, j.node, destDir, ancestors, 0);
+                exportWalk(j.fs, j.node, destDir, ancestors, 0, j.skipDeleted);
                 if (exportCancel_.load()) break;
             }
         } catch (const std::exception&) {

@@ -39,6 +39,10 @@ private slots:
     void onItemSelected();
     void onItemChanged(QTreeWidgetItem* item, int column);
     void exportSelected();
+    // Untick every deleted (orange/red/grey) entry, including the ones inside
+    // checked folders that were never expanded: those folders are flagged so
+    // their export walk leaves deleted entries out.
+    void uncheckDeleted();
     // Right-click menu on the tree: offers "Unlock BitLocker..." on a still-
     // locked BitLocker partition row.
     void showTreeMenu(const QPoint& pos);
@@ -84,13 +88,20 @@ private:
 
     // Export: gather the checked subtree roots, then mirror each to disk by
     // walking the filesystem (so lazily-unloaded children are included too).
-    void collectExportRoots(QTreeWidgetItem* item, QList<QTreeWidgetItem*>& out);
+    // `skipDeleted` is filled in parallel with `out`: true when that root is to
+    // be exported without its deleted descendants.
+    void collectExportRoots(QTreeWidgetItem* item, QList<QTreeWidgetItem*>& out,
+                            QList<bool>& skipDeleted);
+    // Re-derive each checkable ancestor's tri-state from its loaded children,
+    // starting at `p` and walking up.
+    void refreshCheckStates(QTreeWidgetItem* p);
     // Runs on the export worker thread - must not touch any Qt widgets.
     // `ancestors` holds dirIdentity() for every directory currently open on
     // the recursion path, so a directory that points back into its own
     // ancestry is caught instead of being mirrored forever.
     void exportWalk(de::Filesystem* fs, const de::FsNode& node, const QString& destDir,
-                    std::vector<uint64_t>& ancestors, int depth);
+                    std::vector<uint64_t>& ancestors, int depth,
+                    bool skipDeleted);
 
     bool updatingChecks_ = false;  // reentrancy guard for check propagation
 
